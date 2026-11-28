@@ -2868,6 +2868,7 @@ export type FetcherWithComponents<TData> = Fetcher<TData> & {
  *   // states are available on the fetcher
  *   fetcher.state // "idle" | "loading" | "submitting"
  *   fetcher.data // the data returned from the action or loader
+ *   fetcher.fetchKey // id of the latest submission, useful as an idempotency key
  *
  *   // render a form
  *   <fetcher.Form method="post" />

@@ -1012,7 +1012,7 @@ describe("fetchers", () => {
       await C.loaders.foo.resolve(null);
     });
 
-    it("aborts resubmissions action call", async () => {
+    it("serializes resubmissions to the action", async () => {
       let t = initializeTest();
       let key = "KEY";
       let A = await t.fetch("/foo", key, {
@@ -1023,18 +1023,44 @@ describe("fetchers", () => {
         formMethod: "post",
         formData: createFormData({ key: "value" }),
       });
+      // Resubmissions are serialized per fetcher key instead of aborting the
+      // in-flight submission - every submission reaches the action
+      expect(A.actions.foo.stub).toHaveBeenCalledTimes(1);
+      expect(B.actions.foo.stub).not.toHaveBeenCalled();
+
+      await A.actions.foo.resolve("A ACTION");
+      await A.loaders.root.resolve(null);
+      await A.loaders.index.resolve(null);
+      await tick();
+
+      expect(B.actions.foo.stub).toHaveBeenCalledTimes(1);
+
       let C = await t.fetch("/foo", key, {
         formMethod: "post",
         formData: createFormData({ key: "value" }),
       });
-      expect(A.actions.foo.signal.aborted).toBe(true);
-      expect(B.actions.foo.signal.aborted).toBe(true);
-      await C.actions.foo.resolve(null);
+      expect(C.actions.foo.stub).not.toHaveBeenCalled();
+
+      await B.actions.foo.resolve("B ACTION");
+      await B.loaders.root.resolve(null);
+      await B.loaders.index.resolve(null);
+      await tick();
+
+      expect(C.actions.foo.stub).toHaveBeenCalledTimes(1);
+
+      await C.actions.foo.resolve("C ACTION");
       await C.loaders.root.resolve(null);
       await C.loaders.index.resolve(null);
+
+      expect(A.actions.foo.signal.aborted).toBe(false);
+      expect(B.actions.foo.signal.aborted).toBe(false);
+      expect(C.actions.foo.signal.aborted).toBe(false);
+      // Only the newest submission lands in fetcher state
+      expect(t.fetchers[key].data).toBe("C ACTION");
+      expect(t.router._internalFetchControllers.size).toBe(0);
     });
 
-    it("aborts resubmissions loader call", async () => {
+    it("does not abort in-flight revalidation loaders on resubmission", async () => {
       let t = initializeTest({
         url: "/foo",
         hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
@@ -1049,18 +1075,29 @@ describe("fetchers", () => {
         formMethod: "post",
         formData: createFormData({ key: "value" }),
       });
-      expect(A.loaders.foo.signal.aborted).toBe(true);
-      await C.actions.foo.resolve(null);
+
+      // C is queued behind A's revalidation which is not aborted
+      expect(C.actions.foo.stub).not.toHaveBeenCalled();
+      await A.loaders.root.resolve("A ROOT LOADER");
+      await A.loaders.foo.resolve("A LOADER");
+      expect(A.loaders.foo.signal.aborted).toBe(false);
+      // The superseded submission still lands its revalidation
+      expect(t.router.state.loaderData.foo).toBe("A LOADER");
+      await tick();
+
+      expect(C.actions.foo.stub).toHaveBeenCalledTimes(1);
+      await C.actions.foo.resolve("C ACTION");
       await C.loaders.root.resolve(null);
       await C.loaders.foo.resolve(null);
+      expect(t.fetchers[key].data).toBe("C ACTION");
     });
 
     describe(`
-      A) POST |--|--XXX
-      B) POST       |----XXX|XXX
-      C) POST            |----|---O
+      A) POST |--|--|
+      B) POST       |-------|
+      C) POST            |------|---O
     `, () => {
-      it("aborts A load, ignores A resolve, aborts B action", async () => {
+      it("serializes same-key submissions, only the newest lands in fetcher state", async () => {
         let t = initializeTest({
           url: "/foo",
           hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
@@ -1078,42 +1115,55 @@ describe("fetchers", () => {
           formMethod: "post",
           formData: createFormData({ key: "value" }),
         });
-        expect(A.loaders.foo.signal.aborted).toBe(true);
+        // B takes over the fetcher state right away, but its action is queued
+        // behind A's revalidation
+        expect(B.actions.foo.stub).not.toHaveBeenCalled();
+        expect(A.loaders.foo.signal.aborted).toBe(false);
         expect(t.fetchers[key].data).toBe("A ACTION");
 
+        // A is stale - its revalidation still updates loader data but it does
+        // not write to fetcher state
         await A.loaders.root.resolve("A ROOT LOADER");
         await A.loaders.foo.resolve("A LOADER");
-        expect(t.router.state.loaderData.foo).toBe("FOO");
+        expect(t.router.state.loaderData.foo).toBe("A LOADER");
+        await tick();
+
+        expect(B.actions.foo.stub).toHaveBeenCalledTimes(1);
 
         let C = await t.fetch("/foo", key, {
           formMethod: "post",
           formData: createFormData({ key: "value" }),
         });
-        expect(B.actions.foo.signal.aborted).toBe(true);
+        expect(C.actions.foo.stub).not.toHaveBeenCalled();
 
         await B.actions.foo.resolve("B ACTION");
+        // B is also stale - the fetcher state still reflects C's submission
         expect(t.fetchers[key].data).toBe("A ACTION");
-
-        await C.actions.foo.resolve("C ACTION");
-        expect(t.fetchers[key].data).toBe("C ACTION");
 
         await B.loaders.root.resolve("B ROOT LOADER");
         await B.loaders.foo.resolve("B LOADER");
-        expect(t.router.state.loaderData.foo).toBe("FOO");
+        expect(t.router.state.loaderData.foo).toBe("B LOADER");
+        await tick();
 
+        expect(C.actions.foo.stub).toHaveBeenCalledTimes(1);
+        await C.actions.foo.resolve("C ACTION");
         await C.loaders.root.resolve("C ROOT LOADER");
         await C.loaders.foo.resolve("C LOADER");
+
+        expect(A.actions.foo.signal.aborted).toBe(false);
+        expect(B.actions.foo.signal.aborted).toBe(false);
+        expect(C.actions.foo.signal.aborted).toBe(false);
         expect(t.fetchers[key].data).toBe("C ACTION");
         expect(t.router.state.loaderData.foo).toBe("C LOADER");
       });
     });
 
     describe(`
-      A) k1 |----|----X
+      A) k1 |----|----|
       B) k2   |----|-----O
-      C) k1           |-----|---O
+      C) k1           |------|---O
     `, () => {
-      it("aborts A load, commits B and C loads", async () => {
+      it("queues same-key resubmission behind the in-flight revalidation", async () => {
         let t = initializeTest({
           url: "/foo",
           hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
@@ -1138,24 +1188,161 @@ describe("fetchers", () => {
           formMethod: "post",
           formData: createFormData({ key: "value" }),
         });
-        expect(Ak1.loaders.foo.signal.aborted).toBe(true);
+        // C is queued behind A's revalidation which is not aborted
+        expect(Ck1.actions.foo.stub).not.toHaveBeenCalled();
+        expect(Ak1.loaders.foo.signal.aborted).toBe(false);
 
         await Ak1.loaders.root.resolve("A ROOT LOADER");
         await Ak1.loaders.foo.resolve("A LOADER");
-        expect(t.router.state.loaderData.foo).toBe("FOO");
+        expect(t.router.state.loaderData.foo).toBe("A LOADER");
+        await tick();
+
+        // C's action starts once A's submission has fully settled
+        expect(Ck1.actions.foo.stub).toHaveBeenCalledTimes(1);
 
         await Bk2.loaders.root.resolve("B ROOT LOADER");
         await Bk2.loaders.foo.resolve("B LOADER");
-        expect(Ck1.actions.foo.signal.aborted).toBe(false);
         expect(t.router.state.loaderData.foo).toBe("B LOADER");
 
         await Ck1.actions.foo.resolve("C ACTION");
         await Ck1.loaders.root.resolve("C ROOT LOADER");
         await Ck1.loaders.foo.resolve("C LOADER");
 
+        expect(Ck1.actions.foo.signal.aborted).toBe(false);
         expect(t.fetchers[k1].data).toBe("C ACTION");
         expect(t.router.state.loaderData.foo).toBe("C LOADER");
       });
+    });
+  });
+
+  describe("fetcher submission serialization", () => {
+    it("exposes an incrementing fetchKey on submission states", async () => {
+      let t = initializeTest({
+        url: "/foo",
+        hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
+      });
+      let key = "KEY";
+
+      let A = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      let firstFetchKey = t.router.state.fetchers.get(key)?.fetchKey;
+      expect(typeof firstFetchKey).toBe("number");
+
+      let B = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      // The newest submission takes over the fetcher state immediately with
+      // its own fetchKey
+      let secondFetchKey = t.router.state.fetchers.get(key)?.fetchKey;
+      expect(secondFetchKey).toBe((firstFetchKey as number) + 1);
+
+      // Let both submissions settle
+      await A.actions.foo.resolve("A ACTION");
+      await A.loaders.root.resolve(null);
+      await A.loaders.foo.resolve(null);
+      await tick();
+      await B.actions.foo.resolve("B ACTION");
+      await B.loaders.root.resolve(null);
+      await B.loaders.foo.resolve(null);
+    });
+
+    it("keeps fetchKey on the fetcher through completion", async () => {
+      let t = initializeTest({
+        url: "/foo",
+        hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
+      });
+      let key = "KEY";
+
+      let A = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      let fetchKey = t.router.state.fetchers.get(key)?.fetchKey;
+
+      await A.actions.foo.resolve("A ACTION");
+      expect(t.router.state.fetchers.get(key)?.fetchKey).toBe(fetchKey);
+
+      await A.loaders.root.resolve(null);
+      await A.loaders.foo.resolve(null);
+      expect(t.router.state.fetchers.get(key)).toMatchObject({
+        state: "idle",
+        data: "A ACTION",
+        fetchKey,
+      });
+    });
+
+    it("does not follow redirects from superseded submissions", async () => {
+      let t = initializeTest({
+        url: "/foo",
+        hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
+      });
+      let key = "KEY";
+
+      let A = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      let B = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+
+      // A is superseded - its redirect is not followed, but it still
+      // revalidates so the mutation is reflected in loader data
+      // (shimmed "foo" helper picks up A's revalidation of the /foo routes)
+      let N = await A.actions.foo.redirect("/bar", 301, {}, ["foo"]);
+      await N.loaders.root.resolve("A ROOT LOADER");
+      await N.loaders.foo.resolve("A LOADER");
+      await tick();
+      expect(t.router.state.location.pathname).toBe("/foo");
+      expect(t.router.state.loaderData.foo).toBe("A LOADER");
+
+      expect(B.actions.foo.stub).toHaveBeenCalledTimes(1);
+      await B.actions.foo.resolve("B ACTION");
+      await B.loaders.root.resolve(null);
+      await B.loaders.foo.resolve(null);
+      expect(t.fetchers[key].data).toBe("B ACTION");
+    });
+
+    it("does not block resubmissions behind a redirect navigation", async () => {
+      let t = initializeTest({
+        url: "/foo",
+        hydrationData: { loaderData: { root: "ROOT", foo: "FOO" } },
+      });
+      let key = "KEY";
+
+      let A = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      // A redirects - the redirect navigation is not part of the per-key
+      // queue, so a resubmission does not wait on it
+      await A.actions.foo.redirect("/bar");
+      expect(t.router.state.navigation.state).toBe("loading");
+
+      let B = await t.fetch("/foo", key, {
+        formMethod: "post",
+        formData: createFormData({ key: "value" }),
+      });
+      await tick();
+      expect(B.actions.foo.stub).toHaveBeenCalledTimes(1);
+
+      await B.actions.foo.resolve("B ACTION");
+      // B revalidates against the redirect navigation's location and
+      // completes it on its behalf
+      await B.loaders.root.resolve("B ROOT LOADER");
+      await B.loaders.bar.resolve("B BAR LOADER");
+      await tick();
+
+      expect(t.router.state.location.pathname).toBe("/bar");
+      expect(t.router.state.loaderData).toEqual({
+        root: "B ROOT LOADER",
+        bar: "B BAR LOADER",
+      });
+      expect(t.fetchers[key].data).toBe("B ACTION");
     });
   });
 

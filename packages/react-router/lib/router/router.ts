@@ -746,6 +746,13 @@ export type FetcherStates<TData = any> = {
      * If the fetcher has never been called, this will be undefined.
      */
     data: TData | undefined;
+    /**
+     * A monotonically increasing id identifying the submission this fetcher
+     * state corresponds to.  Useful as an idempotency key when firing the
+     * same submission multiple times.  `undefined` for states that don't
+     * correspond to a submission (e.g. `fetcher.load()`).
+     */
+    fetchKey?: number;
   };
 
   /**
@@ -769,6 +776,13 @@ export type FetcherStates<TData = any> = {
     formData: Submission["formData"] | undefined;
     json: Submission["json"] | undefined;
     data: TData | undefined;
+    /**
+     * A monotonically increasing id identifying the submission this fetcher
+     * state corresponds to.  Useful as an idempotency key when firing the
+     * same submission multiple times.  `undefined` for states that don't
+     * correspond to a submission (e.g. `fetcher.load()`).
+     */
+    fetchKey?: number;
   };
 
   /**
@@ -798,6 +812,12 @@ export type FetcherStates<TData = any> = {
     formData: Submission["formData"];
     json: Submission["json"];
     data: TData | undefined;
+    /**
+     * A monotonically increasing id identifying the submission this fetcher
+     * state corresponds to.  Useful as an idempotency key when firing the
+     * same submission multiple times.
+     */
+    fetchKey?: number;
   };
 };
 
@@ -1285,6 +1305,20 @@ export function createRouter(init: RouterInit): Router {
 
   // AbortControllers for any in-flight fetchers
   let fetchControllers = new Map<string, AbortController>();
+
+  // Monotonically increasing id assigned to each fetcher submission so we can
+  // tell which submission is the most recent one for a given fetcher key
+  let incrementingFetchKey = 0;
+
+  // The fetchKey of the most recently issued submission per fetcher key.
+  // Submissions whose fetchKey no longer matches are "stale" - they still run
+  // their action and trigger a revalidation, but they don't write to fetcher
+  // state which is owned by the newest submission
+  let fetcherFetchKeys = new Map<string, number>();
+
+  // Per-key promise chains serializing fetcher submissions (mutations) so a
+  // re-submission no longer aborts the in-flight one
+  let fetchSubmissionQueues = new Map<string, Promise<void>>();
 
   // Track loads based on the order in which they started
   let incrementingLoadId = 0;
@@ -2836,7 +2870,6 @@ export function createRouter(init: RouterInit): Router {
     opts?: RouterFetchOptions,
   ) {
     if (pendingDiscoveryCancellation) await pendingDiscoveryCancellation;
-    abortFetcher(key);
 
     let flushSync = (opts && opts.flushSync) === true;
 
@@ -2896,25 +2929,83 @@ export function createRouter(init: RouterInit): Router {
       return;
     }
 
+    let isMutation = submission && isMutationMethod(submission.formMethod);
+    let fetchKey: number | undefined;
+    let priorSubmission: Promise<void> | undefined;
+    let queueGate: Promise<void> | undefined;
+    let releaseQueue: () => void = () => {};
+
+    if (isMutation) {
+      // Serialize mutations for the same fetcher key instead of aborting the
+      // in-flight submission, so every submission reaches its action and no
+      // result is lost.  `fetchKey` identifies the newest submission - stale
+      // submissions still revalidate but don't write to fetcher state.
+      // Assign it and register our place in the queue before any async work
+      // so submission order is preserved.
+      fetchKey = ++incrementingFetchKey;
+      fetcherFetchKeys.set(key, fetchKey);
+
+      // Abort any in-flight load for this key - if still needed it is re-run
+      // by the post-action revalidation.  In-flight submissions are not
+      // aborted, they are serialized via `fetchSubmissionQueues` below.
+      if (!fetchSubmissionQueues.has(key)) {
+        abortFetcher(key);
+      }
+
+      // This key is no longer actively redirecting - the newest submission
+      // owns the fetcher state from here on
+      fetchRedirectIds.delete(key);
+
+      // Reflect the newest submission in the UI right away, even when a prior
+      // submission for this key is still in flight
+      updateFetcherState(
+        key,
+        {
+          ...getSubmittingFetcher(submission, state.fetchers.get(key)),
+          fetchKey,
+        },
+        { flushSync },
+      );
+
+      // The gate resolves when the next queued submission for this key may
+      // start - when this submission settles, or earlier when it hands off
+      // to a redirect navigation which queued submissions must not wait on
+      priorSubmission = fetchSubmissionQueues.get(key);
+      queueGate = new Promise<void>((r) => (releaseQueue = r));
+      fetchSubmissionQueues.set(key, queueGate);
+    } else {
+      abortFetcher(key);
+    }
+
     // Create a new context per fetch
     let scopedContext = init.getContext
       ? await init.getContext()
       : new RouterContextProvider();
     let preventScrollReset = (opts && opts.preventScrollReset) === true;
 
-    if (submission && isMutationMethod(submission.formMethod)) {
-      await handleFetcherAction(
-        key,
-        routeId,
-        path,
-        matches,
-        scopedContext,
-        fogOfWar.active,
-        flushSync,
-        preventScrollReset,
-        submission,
-        opts && opts.defaultShouldRevalidate,
-      );
+    if (isMutation) {
+      try {
+        if (priorSubmission) await priorSubmission;
+        await handleFetcherAction(
+          key,
+          routeId,
+          path,
+          matches,
+          scopedContext,
+          fogOfWar.active,
+          flushSync,
+          preventScrollReset,
+          submission,
+          opts && opts.defaultShouldRevalidate,
+          fetchKey as number,
+          releaseQueue,
+        );
+      } finally {
+        releaseQueue();
+        if (fetchSubmissionQueues.get(key) === queueGate) {
+          fetchSubmissionQueues.delete(key);
+        }
+      }
       return;
     }
 
@@ -2956,15 +3047,21 @@ export function createRouter(init: RouterInit): Router {
     preventScrollReset: boolean,
     submission: Submission,
     callSiteDefaultShouldRevalidate: boolean | undefined,
+    fetchKey: number,
+    releaseQueue: () => void,
   ) {
+    // A submission is stale once a newer submission has been issued for the
+    // same fetcher key.  Stale submissions still run their action and trigger
+    // a revalidation, but they don't write to fetcher state which is owned by
+    // the newest submission.
+    let isStale = () => fetcherFetchKeys.get(key) !== fetchKey;
+
     if (!future.unstable_customRouteDiscovery) interruptActiveLoads();
     fetchLoadMatches.delete(key);
 
-    // Put this fetcher into it's submitting state
+    // The submitting state was already reflected by fetch() when the
+    // submission was issued - grab it for the fog of war cancellation below
     let existingFetcher = state.fetchers.get(key);
-    updateFetcherState(key, getSubmittingFetcher(submission, existingFetcher), {
-      flushSync,
-    });
 
     let abortController = new AbortController();
     if (future.unstable_customRouteDiscovery) {
@@ -2993,20 +3090,28 @@ export function createRouter(init: RouterInit): Router {
       } else if (discoverResult.type === "cancelled") {
         fetchControllers.delete(key);
         fetchLoadMatches.delete(key);
-        updateFetcherState(key, getDoneFetcher(existingFetcher?.data), {
-          flushSync,
-        });
+        if (!isStale()) {
+          updateFetcherState(
+            key,
+            { ...getDoneFetcher(existingFetcher?.data), fetchKey },
+            { flushSync },
+          );
+        }
         return;
       } else if (discoverResult.type === "error") {
-        setFetcherError(key, routeId, discoverResult.error, { flushSync });
+        if (!isStale()) {
+          setFetcherError(key, routeId, discoverResult.error, { flushSync });
+        }
         return;
       } else if (!discoverResult.matches) {
-        setFetcherError(
-          key,
-          routeId,
-          getInternalRouterError(404, { pathname: path }),
-          { flushSync },
-        );
+        if (!isStale()) {
+          setFetcherError(
+            key,
+            routeId,
+            getInternalRouterError(404, { pathname: path }),
+            { flushSync },
+          );
+        }
         return;
       } else {
         requestMatches = discoverResult.matches;
@@ -3021,7 +3126,9 @@ export function createRouter(init: RouterInit): Router {
         pathname: path,
         routeId: routeId,
       });
-      setFetcherError(key, routeId, error, { flushSync });
+      if (!isStale()) {
+        setFetcherError(key, routeId, error, { flushSync });
+      }
       return;
     }
 
@@ -3074,7 +3181,9 @@ export function createRouter(init: RouterInit): Router {
     // unmounted fetchers so we just revert them to idle
     if (fetchersQueuedForDeletion.has(key)) {
       if (isErrorResult(actionResult)) {
-        updateFetcherState(key, getDoneFetcher(undefined));
+        if (!isStale()) {
+          updateFetcherState(key, { ...getDoneFetcher(undefined), fetchKey });
+        }
         return;
       }
       if (isRedirectResult(actionResult)) {
@@ -3086,7 +3195,11 @@ export function createRouter(init: RouterInit): Router {
       // Let SuccessResult's fall through for revalidation
     } else {
       if (isRedirectResult(actionResult)) {
-        if (pendingNavigationLoadId > originatingLoadId) {
+        if (isStale() || pendingNavigationLoadId > originatingLoadId) {
+          // A newer submission for this fetcher owns the UI now, so don't
+          // follow this redirect - fall through and revalidate instead so the
+          // mutation is still reflected in loader data.
+          //
           // A new navigation was kicked off after our action started, so that
           // should take precedence over this redirect navigation.  That
           // navigation's loaders may have already run before our action
@@ -3097,7 +3210,14 @@ export function createRouter(init: RouterInit): Router {
         } else {
           fetchControllers.delete(key);
           fetchRedirectIds.add(key);
-          updateFetcherState(key, getLoadingFetcher(submission));
+          updateFetcherState(
+            key,
+            { ...getLoadingFetcher(submission), fetchKey },
+          );
+          // Queued submissions for this key don't wait on the redirect
+          // navigation - their state has already taken over the fetcher and
+          // their action runs against the post-redirect location
+          releaseQueue();
           return startRedirectNavigation(
             fetchRequest,
             actionResult,
@@ -3113,7 +3233,9 @@ export function createRouter(init: RouterInit): Router {
 
       // Process any non-redirect errors thrown
       if (isErrorResult(actionResult)) {
-        setFetcherError(key, routeId, actionResult.error);
+        if (!isStale()) {
+          setFetcherError(key, routeId, actionResult.error);
+        }
         return;
       }
     }
@@ -3169,9 +3291,11 @@ export function createRouter(init: RouterInit): Router {
     // mutating state.fetchers.  Set the submitting fetcher into loading state
     // and put all revalidating fetchers (except the current one) into loading
     // state as well.
-    let loadFetcher = getLoadingFetcher(submission, actionResult.data);
     let workingFetchers = new Map(state.fetchers);
-    workingFetchers.set(key, loadFetcher);
+    if (!isStale()) {
+      let loadFetcher = getLoadingFetcher(submission, actionResult.data);
+      workingFetchers.set(key, { ...loadFetcher, fetchKey });
+    }
 
     // Put all revalidating fetchers into the loading state, except for the
     // current fetcher which we want to keep in it's current loading state which
@@ -3249,9 +3373,14 @@ export function createRouter(init: RouterInit): Router {
     let getRedirectStateWithDoneFetcher = (s: RouterState) => {
       // Since we let revalidations complete even if the submitting fetcher was
       // deleted, only put it back to idle if it hasn't been deleted.
-      if (!fetcherIsMounted) return s;
+      // Stale submissions don't own the fetcher state - a newer submission
+      // does - so leave it untouched.
+      if (!fetcherIsMounted || isStale()) return s;
       let workingFetchers = new Map(s.fetchers);
-      workingFetchers.set(key, getDoneFetcher(actionResult.data));
+      workingFetchers.set(key, {
+        ...getDoneFetcher(actionResult.data),
+        fetchKey,
+      });
       return { ...s, fetchers: workingFetchers };
     };
 
@@ -3260,6 +3389,8 @@ export function createRouter(init: RouterInit): Router {
       // Advance state.fetchers to include the done fetcher before handing off
       // to the redirect navigation so that completeNavigation() sees it as idle.
       state = getRedirectStateWithDoneFetcher(state);
+      // Queued submissions for this key don't wait on the redirect navigation
+      releaseQueue();
       return startRedirectNavigation(
         revalidationRequest,
         redirect.result,
@@ -3276,6 +3407,8 @@ export function createRouter(init: RouterInit): Router {
       // loader executions
       fetchRedirectIds.add(redirect.key);
       state = getRedirectStateWithDoneFetcher(state);
+      // Queued submissions for this key don't wait on the redirect navigation
+      releaseQueue();
       return startRedirectNavigation(
         revalidationRequest,
         redirect.result,
@@ -3291,8 +3424,8 @@ export function createRouter(init: RouterInit): Router {
     // we never mutate the Map that was handed to React via the earlier
     // updateState() call (see #14506).
     let finalFetchers = new Map(state.fetchers);
-    if (fetcherIsMounted) {
-      finalFetchers.set(key, getDoneFetcher(actionResult.data));
+    if (fetcherIsMounted && !isStale()) {
+      finalFetchers.set(key, { ...getDoneFetcher(actionResult.data), fetchKey });
     }
 
     // Process and commit output from loaders
@@ -3877,6 +4010,9 @@ export function createRouter(init: RouterInit): Router {
 
   function resetFetcher(key: string, opts?: { reason?: unknown }) {
     abortFetcher(key, opts?.reason);
+    // Invalidate any in-flight/queued submissions so they don't write back
+    // into fetcher state after the reset
+    fetcherFetchKeys.delete(key);
     fetchLoadMatches.delete(key);
     cancelledFetcherLoads.delete(key);
     updateFetcherState(key, getDoneFetcher(null));
@@ -3896,6 +4032,11 @@ export function createRouter(init: RouterInit): Router {
     fetchLoadMatches.delete(key);
     fetchReloadIds.delete(key);
     fetchRedirectIds.delete(key);
+    // Only drop the fetchKey tracking when no submissions are still queued
+    // for this key - they need it to tell whether they own the fetcher state
+    if (!fetchSubmissionQueues.has(key)) {
+      fetcherFetchKeys.delete(key);
+    }
     fetchersQueuedForDeletion.delete(key);
     cancelledFetcherLoads.delete(key);
     fetchers.delete(key);
