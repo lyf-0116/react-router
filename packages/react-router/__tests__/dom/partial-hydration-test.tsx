@@ -430,6 +430,11 @@ function testPartialHydration(
     );
     let { container } = render(<RouterProvider router={router} />);
 
+    // The initial hydration Pop never surfaces a `loading` navigation state
+    // (that would diverge from the server HTML), but the router still knows it
+    // is mid-hydration so the HydrateFallback is eligible.
+    expect(router.state.navigation.state).toBe("idle");
+    expect(router.state.phase).toBe("hydration");
     expect(getHtml(container)).toMatchInlineSnapshot(`
       "<div>
         <h1>
@@ -443,6 +448,7 @@ function testPartialHydration(
 
     dfd.resolve("INDEX DATA");
     await waitFor(() => screen.getByText(/INDEX DATA/));
+    expect(router.state.phase).toBe("idle");
     expect(getHtml(container)).toMatchInlineSnapshot(`
       "<div>
         <h1>

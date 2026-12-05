@@ -53,6 +53,7 @@ import type {
   MiddlewareNextFunction,
   PatchRoutesOnNavigationFunction,
   MapRoutePropertiesFunction,
+  RouterPhase,
 } from "./utils";
 import {
   DiscoveryCancelledError,
@@ -72,6 +73,7 @@ import {
   stripBasename,
   RouterContextProvider,
   getRoutePattern,
+  getRouteRenderState,
   removeDoubleSlashes,
   resolvePath,
 } from "./utils";
@@ -387,6 +389,14 @@ export interface RouterState {
    * Tracks whether we should be rendering a HydrateFallback during hydration
    */
   renderFallback: boolean;
+
+  /**
+   * Lifecycle phase the router is currently rendering in. Unlike
+   * `navigation.state`, this distinguishes the initial hydration (which runs
+   * as a `Pop` navigation that never becomes `loading`) from a genuinely idle
+   * router so rendering can decide whether `HydrateFallback`s are eligible.
+   */
+  phase: RouterPhase;
 
   /**
    * Current scroll position we should start at for a new view
@@ -1133,6 +1143,7 @@ export function createRouter(init: RouterInit): Router {
   let initialErrors: RouteData | null = null;
   let initialized: boolean;
   let renderFallback: boolean;
+  let phase: RouterPhase;
 
   if (initialMatches == null && !init.patchRoutesOnNavigation) {
     // If we do not match a user-provided-route, fall back to the root
@@ -1143,6 +1154,7 @@ export function createRouter(init: RouterInit): Router {
     let { matches, route } = getShortCircuitMatches(dataRoutes.activeRoutes);
     initialized = true;
     renderFallback = !initialized;
+    phase = "idle";
     initialMatches = matches;
     initialErrors = { [route.id]: error };
   } else {
@@ -1165,6 +1177,7 @@ export function createRouter(init: RouterInit): Router {
     if (!initialMatches) {
       initialized = false;
       renderFallback = !initialized;
+      phase = "hydration";
       initialMatches = [];
 
       // If partial hydration and fog of war is enabled, we will be running
@@ -1180,12 +1193,14 @@ export function createRouter(init: RouterInit): Router {
       // functions around still then we'll need to run them in initialize()
       initialized = false;
       renderFallback = !initialized;
+      phase = "hydration";
     } else if (
       !initialMatches.some((m) => routeHasLoaderOrMiddleware(m.route))
     ) {
       // If we've got no loaders or middleware to run, then we're good to go
       initialized = true;
       renderFallback = !initialized;
+      phase = "idle";
     } else {
       // With "partial hydration", we're initialized so long as we were
       // provided with hydrationData for every route with a loader, and no loaders
@@ -1210,10 +1225,17 @@ export function createRouter(init: RouterInit): Router {
       renderFallback = false;
       initialized = true;
       relevantMatches.forEach((m) => {
-        let status = getRouteHydrationStatus(m.route, loaderData, errors);
+        let status = getRouteRenderState(
+          m.route,
+          loaderData,
+          errors,
+          "hydration",
+          false,
+        );
         renderFallback = renderFallback || status.renderFallback;
         initialized = initialized && !status.shouldLoad;
       });
+      phase = initialized ? "idle" : "hydration";
     }
   }
 
@@ -1224,6 +1246,7 @@ export function createRouter(init: RouterInit): Router {
     matches: initialMatches,
     initialized,
     renderFallback,
+    phase,
     navigation: IDLE_NAVIGATION,
     // Don't restore on initial updateState() if we were SSR'd
     restoreScrollPosition: init.hydrationData != null ? false : null,
@@ -1676,6 +1699,7 @@ export function createRouter(init: RouterInit): Router {
         location,
         initialized: true,
         renderFallback: false,
+        phase: "idle",
         navigation: IDLE_NAVIGATION,
         revalidation: "idle",
         restoreScrollPosition,
@@ -2246,6 +2270,9 @@ export function createRouter(init: RouterInit): Router {
     updateState({
       navigation: IDLE_NAVIGATION,
       revalidation: "idle",
+      // A cancelled hydration is still waiting on its initial data load, while
+      // a cancelled post-hydration navigation settles back to a real idle.
+      phase: state.initialized ? "idle" : "hydration",
       blockers,
       ...(didUpdateFetchers ? { fetchers } : {}),
     });
@@ -2520,6 +2547,7 @@ export function createRouter(init: RouterInit): Router {
         updateState(
           {
             navigation: loadingNavigation,
+            phase: "loading",
             ...(actionData !== undefined ? { actionData } : {}),
           },
           {
@@ -2654,6 +2682,7 @@ export function createRouter(init: RouterInit): Router {
       if (!isFogOfWar) {
         // Only update navigation/actionNData if we didn't already do it above
         updates.navigation = loadingNavigation;
+        updates.phase = "loading";
         let actionData = getUpdatedActionData(pendingActionResult);
         if (actionData !== undefined) {
           updates.actionData = actionData;
@@ -5741,10 +5770,12 @@ function getMatchesToLoad(
       forceShouldLoad = false;
     } else if (initialHydration) {
       // Only run on hydration if this is a hydrating `clientLoader`
-      let { shouldLoad } = getRouteHydrationStatus(
+      let { shouldLoad } = getRouteRenderState(
         route,
         state.loaderData,
         state.errors,
+        "hydration",
+        false,
       );
       forceShouldLoad = shouldLoad;
     } else if (isNewLoader(state.loaderData, state.matches[index], match)) {
@@ -5952,44 +5983,6 @@ function routeHasLoaderOrMiddleware(route: RouteObject) {
     route.loader != null ||
     (route.middleware != null && route.middleware.length > 0)
   );
-}
-
-// Determine if a given route needs to be loaded during hydration and whether
-// or not re should render the HydrateFallback.  The are usually tightly coupled
-// except for when we are loading a route due to `loader.hydrate=true`, in which
-// case we don't want to render a fallback
-function getRouteHydrationStatus(
-  route: DataRouteObject,
-  loaderData: RouteData | null | undefined,
-  errors: RouteData | null | undefined,
-): { shouldLoad: boolean; renderFallback: boolean } {
-  // We dunno if we have a loader - gotta find out!
-  if (route.lazy) {
-    return { shouldLoad: true, renderFallback: true };
-  }
-
-  // No loader or middleware, nothing to run
-  if (!routeHasLoaderOrMiddleware(route)) {
-    return { shouldLoad: false, renderFallback: false };
-  }
-
-  let hasData = loaderData != null && route.id in loaderData;
-  let hasError = errors != null && errors[route.id] !== undefined;
-
-  // Don't run if we error'd during SSR
-  if (!hasData && hasError) {
-    return { shouldLoad: false, renderFallback: false };
-  }
-
-  // Explicitly opting-in to running on hydration, only showing the fallback if
-  // we don't have data
-  if (typeof route.loader === "function" && route.loader.hydrate === true) {
-    return { shouldLoad: true, renderFallback: !hasData };
-  }
-
-  // Otherwise, run if we're not yet initialized with anything
-  let shouldLoad = !hasData && !hasError;
-  return { shouldLoad, renderFallback: shouldLoad };
 }
 
 function isNewLoader(

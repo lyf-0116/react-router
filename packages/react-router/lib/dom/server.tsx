@@ -198,6 +198,7 @@ export function StaticRouterProvider({
     matches: state.matches,
     initialized: state.initialized,
     renderFallback: state.renderFallback,
+    phase: state.phase,
     restoreScrollPosition: state.restoreScrollPosition,
     preventScrollReset: state.preventScrollReset,
     blockers: state.blockers,
@@ -423,6 +424,9 @@ export function createStaticRouter(
         errors: context.errors,
         initialized: true,
         renderFallback: false,
+        // SSR has no client-side data yet; treat not-ready matches as if they
+        // were still hydrating so HydrateFallback eligibility is preserved
+        phase: "hydration" as const,
         navigation: IDLE_NAVIGATION,
         restoreScrollPosition: null,
         preventScrollReset: false,

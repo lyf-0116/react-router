@@ -51,6 +51,7 @@ import {
   decodePath,
   getResolveToMatches,
   getRoutePattern,
+  getRouteRenderState,
   isBrowser,
   isRouteErrorResponse,
   joinPaths,
@@ -1305,18 +1306,19 @@ export function _renderMatches(
       }
 
       if (match.route.id) {
-        let { loaderData, errors } = dataRouterState;
-        let needsToRunLoader =
-          match.route.loader &&
-          !loaderData.hasOwnProperty(match.route.id) &&
-          (!errors || errors[match.route.id] === undefined);
-        if (match.route.lazy || needsToRunLoader) {
-          // We found the first route that's not ready to render (waiting on
-          // lazy, or has a loader that hasn't run yet) - render up until the
-          // appropriate fallback
-          if (dataRouterOpts.isStatic) {
-            renderFallback = true;
-          }
+        let { canRender, renderFallback: routeRenderFallback } =
+          getRouteRenderState(
+            match.route,
+            dataRouterState.loaderData,
+            dataRouterState.errors,
+            dataRouterState.phase,
+            dataRouterOpts.isStatic,
+          );
+        if (!canRender) {
+          // We found the first route that can't render yet (waiting on a lazy
+          // module, or a loader/middleware that hasn't run without data to
+          // show) - render up until the appropriate fallback
+          renderFallback = renderFallback || routeRenderFallback;
           if (fallbackIndex >= 0) {
             renderedMatches = renderedMatches.slice(0, fallbackIndex + 1);
           } else {

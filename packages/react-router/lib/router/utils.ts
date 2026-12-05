@@ -2542,3 +2542,134 @@ export function parseToInfo<T extends To | string>(
     to,
   };
 }
+
+/**
+ * Lifecycle phase the router is rendering in. This is distinct from
+ * `navigation.state` because the initial hydration intentionally runs as a
+ * `Pop` navigation that never enters a `loading` navigation state (otherwise
+ * the first client render would diverge from the server HTML and fail to
+ * hydrate), yet it still needs to know it is not genuinely idle so it can
+ * render `HydrateFallback`s.
+ *
+ * - `"hydration"` - initial data load is still in flight (SSR partial
+ *   hydration, SPA startup, or fog-of-war discovery)
+ * - `"loading"` - a regular post-hydration navigation is in flight
+ * - `"idle"` - no navigation or hydration work is pending
+ *
+ * @private
+ */
+export type RouterPhase = "hydration" | "loading" | "idle";
+
+/**
+ * Result of evaluating whether a single route can render its own content.
+ *
+ * @private
+ */
+export interface RouteRenderState {
+  /**
+   * Whether the router still needs to run work for this route (resolve a
+   * `lazy` module, or run a loader/middleware).
+   */
+  shouldLoad: boolean;
+  /**
+   * Whether the route has content it can render right now. This is `false`
+   * while a `lazy` module is unresolved or a loader/middleware has to run
+   * without any data/error to render with. A `clientLoader` opted into
+   * hydration can still render with its existing data while the fresh loader
+   * runs, so this stays `true` in that case.
+   */
+  canRender: boolean;
+  /**
+   * Whether a `HydrateFallback` should be rendered in place of the route's
+   * content while it is not ready.
+   */
+  renderFallback: boolean;
+}
+
+function routeHasLoaderOrMiddleware(route: RouteObject): boolean {
+  return (
+    route.loader != null ||
+    (route.middleware != null && route.middleware.length > 0)
+  );
+}
+
+/**
+ * Single source of truth for "can this route render its content right now?".
+ * This unifies the hydration decision made inside the router, the per-route
+ * readiness check made while rendering matches, and the static (SSR) decision
+ * so all three agree on when a `HydrateFallback` is appropriate instead of
+ * rendering the route `Component`/`element`.
+ *
+ * The `phase` distinguishes initial hydration from a normal navigation:
+ * hydration never surfaces a `loading` navigation state (the server HTML has
+ * no pending navigation, so flipping to `loading` on the first client frame
+ * would break hydration), whereas a real navigation is free to render pending
+ * UI. When `isStatic` is set we're rendering on the server, where the browser
+ * side has no data yet: a route without data must cut over to a fallback if
+ * one exists, otherwise it renders empty.
+ *
+ * @private
+ * @param route The route being evaluated
+ * @param loaderData The loader data currently available on the router
+ * @param errors The route errors currently available on the router
+ * @param phase Whether the router is hydrating, loading, or idle
+ * @param isStatic Whether this evaluation runs during SSR/static rendering
+ * @returns Whether the route still needs to load, can render, and whether to
+ * show its `HydrateFallback`
+ */
+export function getRouteRenderState(
+  route: RouteObject,
+  loaderData: RouteData | null | undefined,
+  errors: RouteData | null | undefined,
+  phase: RouterPhase,
+  isStatic: boolean,
+): RouteRenderState {
+  // The route module is still pending, so we don't even know if it has a
+  // loader/middleware yet.
+  if (route.lazy) {
+    return { shouldLoad: true, canRender: false, renderFallback: true };
+  }
+
+  // No data work to do - the route can always render.
+  if (!routeHasLoaderOrMiddleware(route)) {
+    return { shouldLoad: false, canRender: true, renderFallback: false };
+  }
+
+  let hasData =
+    loaderData != null && route.id != null && route.id in loaderData;
+  let hasError =
+    errors != null && route.id != null && errors[route.id] !== undefined;
+
+  // Data already errored (e.g. during SSR) - let the error boundary render.
+  if (!hasData && hasError) {
+    return { shouldLoad: false, canRender: true, renderFallback: false };
+  }
+
+  if (hasData) {
+    // A `clientLoader` opted in to re-running on hydration. It renders with
+    // the existing data while the fresh loader is in flight, so there's no
+    // fallback even though the loader still needs to run.
+    if (
+      phase === "hydration" &&
+      typeof route.loader === "function" &&
+      route.loader.hydrate === true
+    ) {
+      return { shouldLoad: true, canRender: true, renderFallback: false };
+    }
+
+    // Data is in hand - render the content directly.
+    return { shouldLoad: false, canRender: true, renderFallback: false };
+  }
+
+  // No data and no error: a loader/middleware still has to run.
+  //
+  // During hydration we render the `HydrateFallback` while the loader runs.
+  // On the server (`isStatic`) there's no browser-side data and no pending
+  // navigation UI, so a route that can't render still has to cut over to its
+  // fallback - without one it renders empty (and warns) rather than rendering
+  // an unloaded component. During a post-hydration navigation on the client,
+  // pending UI is driven by `navigation.state`, so a missing-data match does
+  // not itself render a hydration fallback.
+  let renderFallback = phase === "hydration" || isStatic;
+  return { shouldLoad: true, canRender: false, renderFallback };
+}
